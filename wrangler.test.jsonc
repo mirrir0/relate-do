@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "relate-do-test",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-02",
+  "rules": [
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "RELATE", "class_name": "RelateObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelateObject"] }]
+}

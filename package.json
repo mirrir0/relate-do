@@ -1,0 +1,29 @@
+{
+  "name": "relate-do",
+  "version": "1.0.0",
+  "description": "RelateDB's wasm bundle, packaged as a Durable Object library",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./object": "./src/do.ts",
+    "./shim": "./src/opfs-shim.ts",
+    "./wasm": "./src/relate-wasm/relate.js",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "wasm:verify": "node scripts/verify-wasm.mjs",
+    "wasm:sync": "bash scripts/sync-wasm.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "deploy": "bash scripts/deploy.sh"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.2",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.169.1"
+  }
+}

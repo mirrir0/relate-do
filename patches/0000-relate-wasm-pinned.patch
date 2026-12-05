@@ -1,0 +1,514 @@
+diff --git a/relate/relate-core/src/cancel.rs b/relate/relate-core/src/cancel.rs
+index e2e5e982..331f2b0e 100644
+--- a/relate/relate-core/src/cancel.rs
++++ b/relate/relate-core/src/cancel.rs
+@@ -33,6 +33,15 @@ pub struct CancelToken {
+     /// ([`crate::deadline`]): the cause that lets the engine answer
+     /// [`crate::Error::TimedOut`] rather than a plain cancellation.
+     timed_out: Arc<AtomicBool>,
++    /// The statement deadline as host milliseconds (`f64` bits, `0` unarmed).
++    ///
++    /// A wasm build has no timer thread to fire a deadline, so it is polled
++    /// inline at every cancellation point instead — the same checks the
++    /// executor already samples, against the clock the host installed
++    /// (`relate::install_wasm_clock`). Native builds arm the timer thread and
++    /// never touch this field.
++    #[cfg(target_arch = "wasm32")]
++    pub(crate) deadline_ms: Arc<std::sync::atomic::AtomicU64>,
+ }
+ 
+ impl CancelToken {
+@@ -47,7 +56,22 @@ impl CancelToken {
+     }
+ 
+     /// Whether [`Self::cancel`] has been called on this token or any clone.
++    ///
++    /// On wasm this is also where an armed statement deadline fires: there is
++    /// no timer thread, so the clock is read at the cancellation points the
++    /// executor already samples.
+     pub fn is_cancelled(&self) -> bool {
++        #[cfg(target_arch = "wasm32")]
++        {
++            if !self.cancelled.load(Ordering::Acquire) {
++                let armed = self.deadline_ms.load(Ordering::Acquire);
++                if armed != 0
++                    && crate::deadline::now_ms().is_some_and(|now| now >= f64::from_bits(armed))
++                {
++                    self.cancel_timed_out();
++                }
++            }
++        }
+         self.cancelled.load(Ordering::Acquire)
+     }
+ 
+diff --git a/relate/relate-core/src/deadline.rs b/relate/relate-core/src/deadline.rs
+index e8f72bb0..17a5c651 100644
+--- a/relate/relate-core/src/deadline.rs
++++ b/relate/relate-core/src/deadline.rs
+@@ -90,6 +90,42 @@ impl TimeoutPolicy {
+     }
+ }
+ 
++/// The host clock a wasm build polls its deadlines against.
++///
++/// There is no timer thread on `wasm32`, so [`arm`] cannot be fired by one.
++/// Instead the deadline is written onto the token and checked inline at the
++/// cancellation points the executor already samples (ADR-0111, ADR-0692).
++/// The clock itself belongs to whoever owns the JS runtime, so it is installed
++/// once by the surface (`relate::install_wasm_clock`); a host that installs
++/// none arms nothing, which is the pre-existing behaviour.
++#[cfg(target_arch = "wasm32")]
++mod wasm_clock {
++    use std::sync::OnceLock;
++
++    static CLOCK: OnceLock<fn() -> f64> = OnceLock::new();
++
++    pub fn install(clock: fn() -> f64) {
++        let _ = CLOCK.set(clock);
++    }
++
++    pub fn now_ms() -> Option<f64> {
++        CLOCK.get().map(|clock| clock())
++    }
++}
++
++/// Install the monotonic clock, in milliseconds, a wasm build checks
++/// statement deadlines against. Idempotent; the first clock wins.
++#[cfg(target_arch = "wasm32")]
++pub fn install_wasm_clock(clock: fn() -> f64) {
++    wasm_clock::install(clock);
++}
++
++/// The installed wasm clock, if any. `None` means no deadline can be checked.
++#[cfg(target_arch = "wasm32")]
++pub(crate) fn now_ms() -> Option<f64> {
++    wasm_clock::now_ms()
++}
++
+ /// Disarms its deadline on drop; arm one with [`arm`]. Dropping it at once
+ /// disarms at once, so the guard must be held for the statement.
+ #[must_use = "dropping the guard disarms the deadline; hold it for the statement"]
+@@ -97,6 +133,9 @@ impl TimeoutPolicy {
+ pub struct Armed {
+     #[cfg(not(target_arch = "wasm32"))]
+     key: Option<imp::Key>,
++    /// The token field to clear on drop (wasm arms inline, not on a timer).
++    #[cfg(target_arch = "wasm32")]
++    deadline: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+ }
+ 
+ impl Drop for Armed {
+@@ -105,12 +144,17 @@ impl Drop for Armed {
+         if let Some(key) = self.key.take() {
+             imp::disarm(key);
+         }
++        #[cfg(target_arch = "wasm32")]
++        if let Some(deadline) = self.deadline.take() {
++            deadline.store(0, std::sync::atomic::Ordering::Release);
++        }
+     }
+ }
+ 
+ /// Arm `limit` over `token`: after the budget the token is cancelled with
+-/// the timeout cause, unless the guard is dropped first. A `None` limit,
+-/// or a target without threads (wasm), arms nothing.
++/// the timeout cause, unless the guard is dropped first. A `None` limit arms
++/// nothing. On wasm the deadline is stored on the token and polled inline (see
++/// [`install_wasm_clock`]); with no clock installed it arms nothing.
+ pub fn arm(token: &CancelToken, limit: Option<Duration>) -> Armed {
+     #[cfg(not(target_arch = "wasm32"))]
+     {
+@@ -120,8 +164,17 @@ pub fn arm(token: &CancelToken, limit: Option<Duration>) -> Armed {
+     }
+     #[cfg(target_arch = "wasm32")]
+     {
+-        let _ = (token, limit);
+-        Armed {}
++        use std::sync::atomic::Ordering;
++        match (limit.filter(|budget| !budget.is_zero()), wasm_clock::now_ms()) {
++            (Some(budget), Some(now)) => {
++                let at = now + budget.as_secs_f64() * 1000.0;
++                token.deadline_ms.store(at.to_bits(), Ordering::Release);
++                Armed {
++                    deadline: Some(std::sync::Arc::clone(&token.deadline_ms)),
++                }
++            }
++            _ => Armed { deadline: None },
++        }
+     }
+ }
+ 
+diff --git a/relate/relate/src/binding.rs b/relate/relate/src/binding.rs
+index 43c10b4e..60001e08 100644
+--- a/relate/relate/src/binding.rs
++++ b/relate/relate/src/binding.rs
+@@ -229,7 +229,16 @@ fn optional_params(
+ ) -> Result<BTreeMap<String, Value>, serde_json::Value> {
+     match params_json.filter(|text| !text.trim().is_empty()) {
+         None => Ok(BTreeMap::new()),
+-        Some(text) => params_from_json(text).map_err(|message| wire::error_envelope(&message)),
++        Some(text) => params_from_json(text).map_err(|message| {
++            let mut envelope = wire::error_envelope(&message);
++            if let serde_json::Value::Object(object) = &mut envelope {
++                object.insert(
++                    "errorCode".into(),
++                    serde_json::Value::String("Neo.ClientError.Request.Invalid".into()),
++                );
++            }
++            envelope
++        }),
+     }
+ }
+ 
+@@ -240,10 +249,42 @@ fn optional_params(
+ fn statement_envelope(result: Result<QueryResult, Error>) -> serde_json::Value {
+     match result.and_then(|result| query_result_to_wire(&result)) {
+         Ok(envelope) => envelope,
+-        Err(e) => wire::error_envelope(&e.to_string()),
++        Err(e) => error_envelope(&e),
+     }
+ }
+ 
++/// The wire error envelope for a query-engine error: the one classification
++/// (ADR-0502 §2) beside the message a trust boundary may show.
++///
++/// `error` carries [`client_message`] — the engine's own text for compile and
++/// runtime failures, the fixed [`INTERNAL_MESSAGE`](crate::INTERNAL_MESSAGE)
++/// for the internal stage, so a binding never forwards a host path. The four
++/// classification fields are additive: a client that only reads `error` keeps
++/// working, and one that maps status codes no longer has to scan the text.
++fn error_envelope(error: &Error) -> serde_json::Value {
++    let info = crate::error_info(error);
++    let mut envelope = wire::error_envelope(&crate::client_message(error));
++    if let serde_json::Value::Object(object) = &mut envelope {
++        object.insert(
++            "errorCode".into(),
++            serde_json::Value::String(info.neo4j_code.to_string()),
++        );
++        object.insert(
++            "errorGqlStatus".into(),
++            serde_json::Value::String(info.gql_status.to_string()),
++        );
++        object.insert(
++            "errorStage".into(),
++            serde_json::Value::String(info.stage.as_str().to_string()),
++        );
++        object.insert(
++            "errorRetryable".into(),
++            serde_json::Value::Bool(info.retryable),
++        );
++    }
++    envelope
++}
++
+ /// Run a script of one or more statements and return one wire envelope per
+ /// statement run, in order.
+ ///
+diff --git a/relate/relate/src/lib.rs b/relate/relate/src/lib.rs
+index 0d34c72f..4e08942d 100644
+--- a/relate/relate/src/lib.rs
++++ b/relate/relate/src/lib.rs
+@@ -109,6 +109,16 @@ pub use relate_error::{
+     client_message, embedded_message, error_info, log_internal_original, ErrorInfo, ErrorStage,
+     INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
+ };
++
++/// Install the clock a wasm build checks statement deadlines against
++/// (ADR-0692). A wasm target has no timer thread, so [`Connection::set_statement_timeout`]
++/// is enforced by polling this clock at the engine's own cancellation points
++/// instead of by a timer. Idempotent; the first clock wins, and a host that
++/// installs none arms nothing. Native builds do not need it.
++#[cfg(target_arch = "wasm32")]
++pub fn install_wasm_clock(clock: fn() -> f64) {
++    relate_core::deadline::install_wasm_clock(clock);
++}
+ pub use relate_executor::{
+     BatchFlow, CsvRemote, ExpandIntoCounters, FrontierCounters, FrontierDecline,
+     FrontierDeclineReason, FrontierRunDecline, InTxBatches, KernelRung, MemoCounters,
+diff --git a/surfaces/relate-wasm/src/bindings.rs b/surfaces/relate-wasm/src/bindings.rs
+index a84018ad..f9553be3 100644
+--- a/surfaces/relate-wasm/src/bindings.rs
++++ b/surfaces/relate-wasm/src/bindings.rs
+@@ -3,10 +3,12 @@
+ //! crate root. The OPFS core it opens through lives in `super::opfs`,
+ //! which compiles on every target for its native unit tests.
+ 
++use std::collections::BTreeMap;
+ use std::sync::Arc;
+ 
+ use relate::{
+-    execute_wire, run_script_wire, Connection, Database, OpenMode, OpenOptions, PreviewFeatures,
++    execute_wire, run_script_wire, AccessMode, Connection, Database, OpenMode, OpenOptions,
++    PreviewFeatures,
+ };
+ use relate_formatter::recording;
+ use relate_storage::Vfs;
+@@ -14,9 +16,21 @@ use wasm_bindgen::prelude::*;
+ 
+ use crate::opfs::OpfsVfs;
+ 
++// No timer thread on wasm: the statement deadline (ADR-0692) is polled at the
++// engine's cancellation points, against this clock. `performance.now()` rather
++// than `Date.now()`: a Cloudflare Worker freezes wall-clock time for the
++// duration of a request, so a `Date`-based deadline never advances inside a
++// CPU-bound statement — while the monotonic timer keeps running.
++#[wasm_bindgen(inline_js = "export function relate_now_ms() { return performance.now(); }")]
++extern "C" {
++    #[wasm_bindgen(js_name = relate_now_ms)]
++    fn relate_now_ms() -> f64;
++}
++
+ #[wasm_bindgen(start)]
+ pub fn __start() {
+     console_error_panic_hook::set_once();
++    relate::install_wasm_clock(relate_now_ms);
+ }
+ 
+ /// Opaque handle to a Relate database with one connection.
+@@ -35,6 +49,13 @@ pub struct RelateDb {
+     // reuses it: the fresh store keeps the dialect the page asked for,
+     // never silently narrows it.
+     options: OpenOptions,
++    // Open managed transactions (ADR-0237): id → the connection holding its
++    // `begin`. The native HTTP surface keeps the same map behind its
++    // registry; a wasm host has one thread, so the map needs no lock. The
++    // host owns the ids, the idle policy and the cap — the engine only holds
++    // the snapshot pins.
++    txs: BTreeMap<u32, Connection>,
++    next_tx: u32,
+ }
+ 
+ /// The handle's backing store — the typed fact [`RelateDb::reset`]
+@@ -71,6 +92,8 @@ impl RelateDb {
+             db,
+             backing: Backing::Memory,
+             options,
++            txs: BTreeMap::new(),
++            next_tx: 0,
+         })
+     }
+ 
+@@ -96,9 +119,23 @@ impl RelateDb {
+             db,
+             backing: Backing::Opfs(vfs),
+             options,
++            txs: BTreeMap::new(),
++            next_tx: 0,
+         })
+     }
+ 
++    /// Bound every following statement on this handle (ADR-0692), in
++    /// milliseconds. `None` or `0` clears the bound. A wasm build has no timer
++    /// thread, so the budget is checked inline at the engine's cancellation
++    /// points: a statement that never reaches one still runs to completion.
++    pub fn set_statement_timeout(&mut self, millis: Option<u32>) {
++        self.conn.set_statement_timeout(
++            millis
++                .filter(|ms| *ms > 0)
++                .map(|ms| std::time::Duration::from_millis(u64::from(ms))),
++        );
++    }
++
+     /// Run one statement (`relate::execute_wire`): its wire envelope.
+     pub fn execute(&mut self, query: &str, params_json: Option<String>) -> String {
+         execute_wire(&mut self.conn, query, params_json.as_deref()).to_string()
+@@ -115,11 +152,144 @@ impl RelateDb {
+             .collect()
+     }
+ 
++    /// Fold the WAL into the store's snapshot — `Database::checkpoint_if_pending`,
++    /// the close shape the CLI uses on exit (ADR-0646).
++    ///
++    /// The wasm build has no background checkpoint thread
++    /// (`spawn_interval_worker` returns `Ok(None)` on wasm32) and the automatic
++    /// trigger needs `CHECKPOINT_BYTES` (64 MiB) or `CHECKPOINT_COMMITS`
++    /// (10 000), so a host that writes a little must ask. Idempotent: a session
++    /// with nothing pending over an already-published snapshot writes nothing.
++    /// A read-only handle succeeds without writing.
++    pub fn checkpoint(&self) -> Result<(), JsError> {
++        self.db.checkpoint_if_pending().map_err(to_js_err)
++    }
++
++    /// Refuse writes on the auto-commit connection (ADR-0742): a `READ`
++    /// credential's statements that would change the graph or the catalog are
++    /// rejected by the engine's own plan gate, before any work is done. A
++    /// wasm host resolves the mode per request — the credential's, clamped by
++    /// the request's own `accessMode`.
++    pub fn set_access_mode(&mut self, read_only: bool) {
++        self.conn.set_access_mode(if read_only {
++            AccessMode::Read
++        } else {
++            AccessMode::Write
++        });
++    }
++
++    /// Open a managed transaction and return its id (ADR-0237).
++    ///
++    /// `readOnly` refuses writes on the transaction's connection with the
++    /// engine's own `AccessMode` gate, before any work is done. The caller
++    /// owns the id: it decides when to run, commit or roll back, and the host
++    /// decides the idle policy — the engine only holds the pin.
++    pub fn tx_begin(&mut self, read_only: Option<bool>) -> Result<u32, JsError> {
++        let mut conn = self.db.connect().map_err(to_js_err)?;
++        if read_only.unwrap_or(false) {
++            conn.set_access_mode(AccessMode::Read);
++        }
++        conn.begin().map_err(to_js_err)?;
++        self.next_tx += 1;
++        let id = self.next_tx;
++        self.txs.insert(id, conn);
++        Ok(id)
++    }
++
++    /// Bound the statements run inside transaction `id`, in milliseconds
++    /// (ADR-0692). `None` or `0` clears the bound. Each transaction holds its
++    /// own connection, so the budget is set per transaction, not on the
++    /// auto-commit handle.
++    #[wasm_bindgen(js_name = txSetStatementTimeout)]
++    pub fn tx_set_statement_timeout(&mut self, id: u32, millis: Option<u32>) -> bool {
++        let Some(conn) = self.txs.get_mut(&id) else {
++            return false;
++        };
++        conn.set_statement_timeout(
++            millis
++                .filter(|ms| *ms > 0)
++                .map(|ms| std::time::Duration::from_millis(u64::from(ms))),
++        );
++        true
++    }
++
++    /// Run one statement inside transaction `id`: its wire envelope.
++    pub fn tx_execute(&mut self, id: u32, query: &str, params_json: Option<String>) -> String {
++        match self.txs.get_mut(&id) {
++            Some(conn) => execute_wire(conn, query, params_json.as_deref()).to_string(),
++            None => tx_missing(id),
++        }
++    }
++
++    /// Run a script inside transaction `id`: one envelope per statement, as
++    /// [`RelateDb::executeScript`] does.
++    #[wasm_bindgen(js_name = txExecuteScript)]
++    pub fn tx_execute_script(
++        &mut self,
++        id: u32,
++        script: &str,
++        params_json: Option<String>,
++    ) -> Vec<String> {
++        match self.txs.get_mut(&id) {
++            Some(conn) => run_script_wire(conn, script, params_json.as_deref())
++                .iter()
++                .map(|envelope| envelope.to_string())
++                .collect(),
++            None => vec![tx_missing(id)],
++        }
++    }
++
++    /// Commit transaction `id` and release it. The envelope carries the
++    /// engine's bookmark, if it produced one.
++    pub fn tx_commit(&mut self, id: u32) -> String {
++        let Some(mut conn) = self.txs.remove(&id) else {
++            return tx_missing(id);
++        };
++        match conn.commit() {
++            Ok(bookmark) => serde_json::json!({
++                "ok": true,
++                "bookmark": bookmark,
++            })
++            .to_string(),
++            Err(error) => tx_failure(&error),
++        }
++    }
++
++    /// Roll transaction `id` back and release it.
++    pub fn tx_rollback(&mut self, id: u32) -> String {
++        let Some(mut conn) = self.txs.remove(&id) else {
++            return tx_missing(id);
++        };
++        match conn.rollback() {
++            Ok(()) => serde_json::json!({ "ok": true }).to_string(),
++            Err(error) => tx_failure(&error),
++        }
++    }
++
++    /// The ids of the transactions this handle still holds, ascending.
++    #[wasm_bindgen(js_name = txOpen)]
++    pub fn tx_open(&self) -> Vec<u32> {
++        self.txs.keys().copied().collect()
++    }
++
++    /// Drop every open transaction, rolling each back. Returns how many were
++    /// dropped. A host calls this before a store-wide operation (import, wipe,
++    /// reset) that the open pins would otherwise sit under.
++    #[wasm_bindgen(js_name = txCloseAll)]
++    pub fn tx_close_all(&mut self) -> u32 {
++        let count = self.txs.len() as u32;
++        self.txs.clear();
++        count
++    }
++
+     /// Reset to a fresh, empty store of the same backing, keeping the
+     /// handle's own open request (ADR-0719: a reset never silently
+     /// narrows the dialect). One dispatch on the typed backing: a parked
+     /// failed reset and a handle opened read-only both refuse.
+     pub fn reset(&mut self) -> Result<(), JsError> {
++        // Open transactions pin the old store; dropping them first rolls each
++        // back before the handles they point at are replaced.
++        self.txs.clear();
+         match self.backing.clone() {
+             Backing::FailedReset => Err(read_only_refusal()),
+             _ if self.db.is_read_only() => Err(read_only_refusal()),
+@@ -253,6 +423,36 @@ fn to_js_err(err: impl std::fmt::Display) -> JsError {
+     JsError::new(&err.to_string())
+ }
+ 
++/// The envelope a statement run against an id the handle does not hold gets:
++/// the same wire shape, with the registry's own typed code.
++fn tx_missing(id: u32) -> String {
++    serde_json::json!({
++        "columns": [],
++        "rows": [],
++        "stats": {},
++        "error": format!("no open transaction {id}"),
++        "errorCode": "Neo.ClientError.Transaction.TransactionNotFound",
++        "errorStage": "runtime",
++        "errorRetryable": false,
++    })
++    .to_string()
++}
++
++fn tx_failure(error: &relate::Error) -> String {
++    let info = relate::error_info(error);
++    serde_json::json!({
++        "columns": [],
++        "rows": [],
++        "stats": {},
++        "error": relate::client_message(error).to_string(),
++        "errorCode": info.neo4j_code,
++        "errorGqlStatus": info.gql_status,
++        "errorStage": info.stage.as_str(),
++        "errorRetryable": info.retryable,
++    })
++    .to_string()
++}
++
+ #[cfg(test)]
+ mod tests {
+     //! The exported surface's own pins (Node runner): the failed-reset
+@@ -286,6 +486,8 @@ mod tests {
+             db,
+             backing: Backing::Opfs(Arc::clone(&vfs)),
+             options: OpenOptions::default(),
++            txs: BTreeMap::new(),
++            next_tx: 0,
+         };
+         // The wipe fails: an untouched slot's flush refuses.
+         pool.fail_wipe();
+@@ -311,6 +513,8 @@ mod tests {
+             db,
+             backing: Backing::Memory,
+             options: OpenOptions::default(),
++            txs: BTreeMap::new(),
++            next_tx: 0,
+         };
+         handle.reset().unwrap();
+         let envelope = handle.execute("CREATE (:Landed)", None);
